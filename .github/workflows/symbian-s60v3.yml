@@ -2255,6 +2255,18 @@ jobs:
           HDIR=$(dirname "$HRH")
           test -f "$HDIR/mmfplugininterfaceuids.hrh" || cp "$HRH" "$HDIR/mmfplugininterfaceuids.hrh"
           sed -i "s#^SYSTEMINCLUDE   /epoc32/include/app\$#&\nSYSTEMINCLUDE   /${HDIR#$EPOCROOT}#" zelda3.mmp
+          # inline MMF destructors pull in system DLLs: ask the SDK which libraries export the symbols
+          for SYM in _ZN12REComSession23DestroyedImplementationE4TUid _ZN11TMMFMessage8CompleteEi; do
+            LIB=""
+            for d in ${EPOCROOT}epoc32/release/armv5/lib/*.dso; do
+              if arm-none-symbianelf-nm -D --defined-only "$d" 2>/dev/null | grep -qE " $SYM(@|$)"; then
+                LIB=$(basename "$d" .dso | sed 's/{.*//'); break
+              fi
+            done
+            test -n "$LIB" || { echo "::error::no SDK library exports $SYM"; exit 1; }
+            echo "$SYM -> $LIB.lib"
+            echo "LIBRARY         $LIB.lib" >> zelda3.mmp
+          done
           bldmake bldfiles
           abld build -keepgoing gcce urel 2>&1 | tee ../../build.log
           R=${EPOCROOT}epoc32
