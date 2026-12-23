@@ -1,0 +1,2276 @@
+name: Build S60v3 SIS (Zelda3, Nokia E65)
+
+# Zelda3 for S60 3rd Edition (Symbian 9.1, Nokia E65 ...), keypad driven.
+# SELF-CONTAINED: this file carries the whole port (s60v3/ tree) and patches the zelda3 sources at build time.
+# Toolchain/SDK/signing steps are the ones from ShevaPDS1's imlacpds1-s60v3.yml (GCCE 3.4.3 + S60 3.0 SDK).
+# Controls and install notes: s60v3/README.md below.
+
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.ref }}-z3-s60v3
+  cancel-in-progress: true
+
+jobs:
+  sources:
+    name: Write port sources and patch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate s60v3/ tree
+        run: |
+          set -e
+          mkdir -p s60v3
+          cat > s60v3/README.md <<'Z3_EOF'
+          # Zelda3 for Nokia E65 (S60 3rd Edition)
+
+          ## Build
+          Put this workflow into `.github/workflows/`, push, take `zelda3_selfsigned.sis` from the `zelda3-e65` artifact.
+
+          ## Install
+          1. Install the SIS (memory card required).
+          2. Copy your US ROM to `E:\zelda3\zelda3.sfc`.
+          3. Start Zelda3. Saves go to `E:\zelda3\saves\`.
+
+          ## Controls (default: phone turned with its top to the LEFT, picture 1:1)
+          | Key | SNES |
+          |-----|------|
+          | d-pad | move (follows the picture) |
+          | d-pad centre, 5 | B (sword) |
+          | 0, 2, 8 | A (action, run) |
+          | 4, 7 | Y (item) |
+          | 6, 9 | X (map) |
+          | 1 / 3 | L / R |
+          | * | Select |
+          | #, right soft key | Start |
+          | left soft key | menu |
+
+          Menu: save/load state, sound, max frameskip, screen (keys right / keys left / upright), FPS, reset, exit.
+          Z3_EOF
+          mkdir -p s60v3/app
+          cat > s60v3/app/aeabi_div.cpp <<'Z3_EOF'
+          // aeabi_div.cpp - own integer division helpers for the ARM/GCCE build.
+          //
+          // On ARMv5 (Thumb) GCC turns every "/" and "%" into a call to __aeabi_idiv / __aeabi_uidiv / ...
+          // which normally come from drtaeabi.dll. Some firmwares/emulators (EKA2L1 logs "Invalid ordinal 222/223,
+          // requested from drtaeabi.dll") do not provide them, the call lands on address 0 and the app dies at the
+          // first division. Defining the helpers here makes the exe self-contained. Shift/subtract only: no
+          // division inside, no libc, no libgcc.
+          #ifdef __SYMBIAN32__
+
+          typedef unsigned int  imlac_u32;
+          typedef unsigned long long imlac_u64;
+
+          static imlac_u32 imlacUDivMod(imlac_u32 n, imlac_u32 d, imlac_u32* aRem)
+              {
+              imlac_u32 q = 0, r = 0;
+              if (d == 0)
+                  {
+                  *aRem = 0;
+                  return 0;
+                  }
+              for (int i = 31; i >= 0; --i)
+                  {
+                  imlac_u32 carry = r >> 31;
+                  r = (r << 1) | ((n >> i) & 1u);
+                  if (carry || r >= d)
+                      {
+                      r -= d;
+                      q |= (1u << i);
+                      }
+                  }
+              *aRem = r;
+              return q;
+              }
+
+          extern "C" {
+
+          imlac_u32 __aeabi_uidiv(imlac_u32 n, imlac_u32 d)
+              {
+              imlac_u32 r;
+              return imlacUDivMod(n, d, &r);
+              }
+
+          // 64-bit return = r0 (quotient) / r1 (remainder), exactly what the EABI wants for *divmod
+          imlac_u64 __aeabi_uidivmod(imlac_u32 n, imlac_u32 d)
+              {
+              imlac_u32 r;
+              imlac_u32 q = imlacUDivMod(n, d, &r);
+              return ((imlac_u64)r << 32) | q;
+              }
+
+          int __aeabi_idiv(int n, int d)
+              {
+              imlac_u32 un = n < 0 ? 0u - (imlac_u32)n : (imlac_u32)n;
+              imlac_u32 ud = d < 0 ? 0u - (imlac_u32)d : (imlac_u32)d;
+              imlac_u32 r;
+              imlac_u32 q = imlacUDivMod(un, ud, &r);
+              return ((n < 0) != (d < 0)) ? (int)(0u - q) : (int)q;
+              }
+
+          long long __aeabi_idivmod(int n, int d)
+              {
+              imlac_u32 un = n < 0 ? 0u - (imlac_u32)n : (imlac_u32)n;
+              imlac_u32 ud = d < 0 ? 0u - (imlac_u32)d : (imlac_u32)d;
+              imlac_u32 r;
+              imlac_u32 q = imlacUDivMod(un, ud, &r);
+              imlac_u32 sq = ((n < 0) != (d < 0)) ? 0u - q : q;
+              imlac_u32 sr = (n < 0) ? 0u - r : r;          // remainder takes the sign of the dividend
+              return (long long)(((imlac_u64)sr << 32) | sq);
+              }
+
+          int __aeabi_idiv0(int aVal) { return aVal; }
+
+          }  // extern "C"
+
+          #endif
+          Z3_EOF
+          mkdir -p s60v3/app
+          cat > s60v3/app/font5x7.h <<'Z3_EOF'
+          // 5x7 font (from the ShevaPDS1 S60v3 port)
+          static const unsigned char kFont5x7[95][5] =
+          {
+          {0x00, 0x00, 0x00, 0x00, 0x00},
+          {0x00, 0x00, 0x5F, 0x00, 0x00},
+          {0x00, 0x07, 0x00, 0x07, 0x00},
+          {0x14, 0x7F, 0x14, 0x7F, 0x14},
+          {0x24, 0x2A, 0x7F, 0x2A, 0x12},
+          {0x23, 0x13, 0x08, 0x64, 0x62},
+          {0x36, 0x49, 0x56, 0x20, 0x50},
+          {0x00, 0x05, 0x03, 0x00, 0x00},
+          {0x00, 0x1C, 0x22, 0x41, 0x00},
+          {0x00, 0x41, 0x22, 0x1C, 0x00},
+          {0x2A, 0x1C, 0x7F, 0x1C, 0x2A},
+          {0x08, 0x08, 0x3E, 0x08, 0x08},
+          {0x00, 0x50, 0x30, 0x00, 0x00},
+          {0x08, 0x08, 0x08, 0x08, 0x08},
+          {0x00, 0x60, 0x60, 0x00, 0x00},
+          {0x20, 0x10, 0x08, 0x04, 0x02},
+          {0x3E, 0x51, 0x49, 0x45, 0x3E},
+          {0x00, 0x42, 0x7F, 0x40, 0x00},
+          {0x42, 0x61, 0x51, 0x49, 0x46},
+          {0x21, 0x41, 0x45, 0x4B, 0x31},
+          {0x18, 0x14, 0x12, 0x7F, 0x10},
+          {0x27, 0x45, 0x45, 0x45, 0x39},
+          {0x3C, 0x4A, 0x49, 0x49, 0x30},
+          {0x01, 0x71, 0x09, 0x05, 0x03},
+          {0x36, 0x49, 0x49, 0x49, 0x36},
+          {0x06, 0x49, 0x49, 0x29, 0x1E},
+          {0x00, 0x36, 0x36, 0x00, 0x00},
+          {0x00, 0x56, 0x36, 0x00, 0x00},
+          {0x08, 0x14, 0x22, 0x41, 0x00},
+          {0x14, 0x14, 0x14, 0x14, 0x14},
+          {0x00, 0x41, 0x22, 0x14, 0x08},
+          {0x02, 0x01, 0x51, 0x09, 0x06},
+          {0x32, 0x49, 0x79, 0x41, 0x3E},
+          {0x7E, 0x11, 0x11, 0x11, 0x7E},
+          {0x7F, 0x49, 0x49, 0x49, 0x36},
+          {0x3E, 0x41, 0x41, 0x41, 0x22},
+          {0x7F, 0x41, 0x41, 0x22, 0x1C},
+          {0x7F, 0x49, 0x49, 0x49, 0x41},
+          {0x7F, 0x09, 0x09, 0x09, 0x01},
+          {0x3E, 0x41, 0x49, 0x49, 0x7A},
+          {0x7F, 0x08, 0x08, 0x08, 0x7F},
+          {0x00, 0x41, 0x7F, 0x41, 0x00},
+          {0x20, 0x40, 0x41, 0x3F, 0x01},
+          {0x7F, 0x08, 0x14, 0x22, 0x41},
+          {0x7F, 0x40, 0x40, 0x40, 0x40},
+          {0x7F, 0x02, 0x0C, 0x02, 0x7F},
+          {0x7F, 0x04, 0x08, 0x10, 0x7F},
+          {0x3E, 0x41, 0x41, 0x41, 0x3E},
+          {0x7F, 0x09, 0x09, 0x09, 0x06},
+          {0x3E, 0x41, 0x51, 0x21, 0x5E},
+          {0x7F, 0x09, 0x19, 0x29, 0x46},
+          {0x46, 0x49, 0x49, 0x49, 0x31},
+          {0x01, 0x01, 0x7F, 0x01, 0x01},
+          {0x3F, 0x40, 0x40, 0x40, 0x3F},
+          {0x1F, 0x20, 0x40, 0x20, 0x1F},
+          {0x3F, 0x40, 0x38, 0x40, 0x3F},
+          {0x63, 0x14, 0x08, 0x14, 0x63},
+          {0x07, 0x08, 0x70, 0x08, 0x07},
+          {0x61, 0x51, 0x49, 0x45, 0x43},
+          {0x00, 0x7F, 0x41, 0x41, 0x00},
+          {0x02, 0x04, 0x08, 0x10, 0x20},
+          {0x00, 0x41, 0x41, 0x7F, 0x00},
+          {0x04, 0x02, 0x01, 0x02, 0x04},
+          {0x40, 0x40, 0x40, 0x40, 0x40},
+          {0x00, 0x01, 0x02, 0x04, 0x00},
+          {0x20, 0x54, 0x54, 0x54, 0x78},
+          {0x7F, 0x48, 0x44, 0x44, 0x38},
+          {0x38, 0x44, 0x44, 0x44, 0x20},
+          {0x38, 0x44, 0x44, 0x48, 0x7F},
+          {0x38, 0x54, 0x54, 0x54, 0x18},
+          {0x08, 0x7E, 0x09, 0x01, 0x02},
+          {0x08, 0x14, 0x54, 0x54, 0x3C},
+          {0x7F, 0x08, 0x04, 0x04, 0x78},
+          {0x00, 0x44, 0x7D, 0x40, 0x00},
+          {0x20, 0x40, 0x44, 0x3D, 0x00},
+          {0x7F, 0x10, 0x28, 0x44, 0x00},
+          {0x00, 0x41, 0x7F, 0x40, 0x00},
+          {0x7C, 0x04, 0x18, 0x04, 0x78},
+          {0x7C, 0x08, 0x04, 0x04, 0x78},
+          {0x38, 0x44, 0x44, 0x44, 0x38},
+          {0x7C, 0x14, 0x14, 0x14, 0x08},
+          {0x08, 0x14, 0x14, 0x18, 0x7C},
+          {0x7C, 0x08, 0x04, 0x04, 0x08},
+          {0x48, 0x54, 0x54, 0x54, 0x20},
+          {0x04, 0x3F, 0x44, 0x40, 0x20},
+          {0x3C, 0x40, 0x40, 0x20, 0x7C},
+          {0x1C, 0x20, 0x40, 0x20, 0x1C},
+          {0x3C, 0x40, 0x30, 0x40, 0x3C},
+          {0x44, 0x28, 0x10, 0x28, 0x44},
+          {0x0C, 0x50, 0x50, 0x50, 0x3C},
+          {0x44, 0x64, 0x54, 0x4C, 0x44},
+          {0x00, 0x08, 0x36, 0x41, 0x00},
+          {0x00, 0x00, 0x7F, 0x00, 0x00},
+          {0x00, 0x41, 0x36, 0x08, 0x00},
+          {0x02, 0x01, 0x02, 0x04, 0x02}
+          };
+          Z3_EOF
+          mkdir -p s60v3/app
+          cat > s60v3/app/z3_fatal.cpp <<'Z3_EOF'
+          // Unrecoverable core error: keep the text in E:\zelda3\error.txt, show it briefly and leave.
+          #include <e32std.h>
+          #include <f32file.h>
+
+          extern "C" void z3_fatal(const char* aMsg)
+              {
+              TPtrC8 msg((const TUint8*)aMsg);
+              RFs fs;
+              if (fs.Connect() == KErrNone)
+                  {
+                  RFile file;
+                  if (file.Replace(fs, _L("E:\\zelda3\\error.txt"), EFileWrite) == KErrNone)
+                      {
+                      file.Write(msg);
+                      file.Close();
+                      }
+                  fs.Close();
+                  }
+              TBuf<80> text;
+              text.Copy(msg.Left(Min(msg.Length(), 80)));
+              User::InfoPrint(text);
+              User::After(4000000);
+              User::Exit(0);
+              }
+          Z3_EOF
+          mkdir -p s60v3/app
+          cat > s60v3/app/z3_libc.cpp <<'Z3_EOF'
+          // The C library subset the game needs, on top of euser/efsrv only (no Open C on the phone).
+          #include <e32std.h>
+          #include <e32base.h>
+          #include <f32file.h>
+          #include <stdarg.h>
+
+          typedef unsigned int zsize;
+          struct Z3File { RFile iFile; };
+
+          static RFs gFs;
+          static TBool gFsOpen = EFalse;
+          static TFileName gBase;
+
+          static RFs& Fs()
+              {
+              if (!gFsOpen) { gFsOpen = (gFs.Connect() == KErrNone); }
+              return gFs;
+              }
+
+          // "saves/sram.dat" -> "E:\zelda3\saves\sram.dat"
+          static void FullName(TFileName& aOut, const char* aName)
+              {
+              aOut.Copy(gBase);
+              while (*aName && aOut.Length() < aOut.MaxLength())
+                  {
+                  TChar c = (TUint8)*aName++;
+                  aOut.Append(c == '/' ? TChar('\\') : c);
+                  }
+              }
+
+          extern "C" {
+
+          void z3_set_basedir(const char* aDir)
+              {
+              gBase.Zero();
+              while (*aDir && gBase.Length() < 120)
+                  {
+                  TChar c = (TUint8)*aDir++;
+                  gBase.Append(c == '/' ? TChar('\\') : c);
+                  }
+              gBase.Append('\\');
+              TFileName saves(gBase);
+              saves.Append(_L("saves\\"));
+              Fs().MkDirAll(saves);
+              }
+
+          // ---- memory -------------------------------------------------------------
+          // Own loops: on some SDKs Mem::Copy is inline and calls memcpy again.
+          void* memcpy(void* d, const void* s, zsize n)
+              {
+              TUint8* x = (TUint8*)d; const TUint8* y = (const TUint8*)s;
+              if ((((TUint)x | (TUint)y) & 3) == 0)
+                  {
+                  for (; n >= 4; n -= 4, x += 4, y += 4) *(TUint32*)x = *(const TUint32*)y;
+                  }
+              while (n--) *x++ = *y++;
+              return d;
+              }
+          void* memmove(void* d, const void* s, zsize n)
+              {
+              TUint8* x = (TUint8*)d; const TUint8* y = (const TUint8*)s;
+              if (x <= y) return memcpy(d, s, n);
+              while (n--) x[n] = y[n];
+              return d;
+              }
+          void* memset(void* d, int c, zsize n)
+              {
+              TUint8* x = (TUint8*)d;
+              const TUint32 w = (TUint32)(c & 0xff) * 0x01010101u;
+              while (n && ((TUint)x & 3)) { *x++ = (TUint8)c; --n; }
+              for (; n >= 4; n -= 4, x += 4) *(TUint32*)x = w;
+              while (n--) *x++ = (TUint8)c;
+              return d;
+              }
+          int memcmp(const void* a, const void* b, zsize n)
+              {
+              const TUint8* x = (const TUint8*)a; const TUint8* y = (const TUint8*)b;
+              for (; n; --n, ++x, ++y) if (*x != *y) return *x - *y;
+              return 0;
+              }
+          void* memchr(const void* s, int c, zsize n)
+              {
+              const TUint8* x = (const TUint8*)s;
+              for (; n; --n, ++x) if (*x == (TUint8)c) return (void*)x;
+              return 0;
+              }
+          void* malloc(zsize n) { return User::Alloc(n ? n : 1); }
+          void* calloc(zsize n, zsize m) { return User::AllocZ(n * m ? n * m : 1); }
+          void* realloc(void* p, zsize n) { return p ? User::ReAlloc(p, n ? n : 1) : User::Alloc(n ? n : 1); }
+          void free(void* p) { if (p) User::Free(p); }
+          void exit(int aCode) { User::Exit(aCode); }
+
+          // ---- strings ------------------------------------------------------------
+          zsize strlen(const char* s) { const char* p = s; while (*p) ++p; return p - s; }
+          int strncmp(const char* a, const char* b, zsize n)
+              {
+              for (; n; --n, ++a, ++b)
+                  {
+                  if (*a != *b || !*a) return (TUint8)*a - (TUint8)*b;
+                  }
+              return 0;
+              }
+          int strcmp(const char* a, const char* b) { return strncmp(a, b, 0x7fffffff); }
+          char* strchr(const char* s, int c)
+              {
+              for (;; ++s)
+                  {
+                  if (*s == (char)c) return (char*)s;
+                  if (!*s) return 0;
+                  }
+              }
+          char* strrchr(const char* s, int c)
+              {
+              const char* r = 0;
+              for (;; ++s)
+                  {
+                  if (*s == (char)c) r = s;
+                  if (!*s) return (char*)r;
+                  }
+              }
+          char* strcpy(char* d, const char* s) { char* r = d; while ((*d++ = *s++) != 0) {} return r; }
+          char* strncpy(char* d, const char* s, zsize n)
+              {
+              zsize i = 0;
+              for (; i < n && s[i]; ++i) d[i] = s[i];
+              for (; i < n; ++i) d[i] = 0;
+              return d;
+              }
+          char* strdup(const char* s)
+              {
+              char* d = (char*)malloc(strlen(s) + 1);
+              if (d) strcpy(d, s);
+              return d;
+              }
+          long strtol(const char* s, char** end, int base)
+              {
+              while (*s == ' ' || *s == '\t') ++s;
+              const int neg = (*s == '-');
+              if (*s == '-' || *s == '+') ++s;
+              if ((base == 0 || base == 16) && s[0] == '0' && (s[1] | 32) == 'x') { base = 16; s += 2; }
+              if (base == 0) base = 10;
+              long v = 0;
+              for (;; ++s)
+                  {
+                  int d = (*s >= '0' && *s <= '9') ? *s - '0' : ((*s | 32) >= 'a' && (*s | 32) <= 'z') ? (*s | 32) - 'a' + 10 : 99;
+                  if (d >= base) break;
+                  v = v * base + d;
+                  }
+              if (end) *end = (char*)s;
+              return neg ? -v : v;
+              }
+          int atoi(const char* s) { return (int)strtol(s, 0, 10); }
+
+          // ---- files --------------------------------------------------------------
+          Z3File* fopen(const char* name, const char* mode)
+              {
+              TFileName full;
+              FullName(full, name);
+              Z3File* f = new Z3File;
+              if (!f) return 0;
+              TInt err = (mode[0] == 'w') ? f->iFile.Replace(Fs(), full, EFileWrite)
+                                          : f->iFile.Open(Fs(), full, EFileRead | EFileShareReadersOnly);
+              if (err != KErrNone) { delete f; return 0; }
+              return f;
+              }
+          int fclose(Z3File* f) { if (f) { f->iFile.Close(); delete f; } return 0; }
+          zsize fread(void* p, zsize size, zsize n, Z3File* f)
+              {
+              const TInt want = (TInt)(size * n);
+              TInt got = 0;
+              while (got < want)
+                  {
+                  TPtr8 ptr((TUint8*)p + got, 0, want - got);
+                  if (f->iFile.Read(ptr) != KErrNone || ptr.Length() == 0) break;
+                  got += ptr.Length();
+                  }
+              return size ? got / size : 0;
+              }
+          zsize fwrite(const void* p, zsize size, zsize n, Z3File* f)
+              {
+              if (!f) return 0;
+              TPtrC8 ptr((const TUint8*)p, size * n);
+              return f->iFile.Write(ptr) == KErrNone ? n : 0;
+              }
+          int fseek(Z3File* f, long off, int whence)
+              {
+              TInt pos = off;
+              return f->iFile.Seek(whence == 0 ? ESeekStart : whence == 1 ? ESeekCurrent : ESeekEnd, pos) == KErrNone ? 0 : -1;
+              }
+          long ftell(Z3File* f) { TInt pos = 0; f->iFile.Seek(ESeekCurrent, pos); return pos; }
+          void rewind(Z3File* f) { fseek(f, 0, 0); }
+          int fflush(Z3File* f) { if (f) f->iFile.Flush(); return 0; }
+          int setvbuf(Z3File*, char*, int, zsize) { return 0; }
+          int fputc(int c, Z3File* f) { char b = (char)c; fwrite(&b, 1, 1, f); return c; }
+          int fputs(const char* s, Z3File* f) { fwrite(s, 1, strlen(s), f); return 0; }
+          int puts(const char*) { return 0; }
+          int remove(const char* name) { TFileName a; FullName(a, name); return Fs().Delete(a) == KErrNone ? 0 : -1; }
+          int rename(const char* from, const char* to)
+              {
+              TFileName a, b;
+              FullName(a, from);
+              FullName(b, to);
+              return Fs().Replace(a, b) == KErrNone ? 0 : -1;
+              }
+
+          // ---- formatting: %d %i %u %x %X %s %c %%, with 0 flag, width and precision --
+          int vsnprintf(char* out, zsize cap, const char* fmt, va_list va)
+              {
+              zsize len = 0;
+          #define PUT(ch) do { if (len + 1 < cap) out[len] = (ch); ++len; } while (0)
+              for (; *fmt; ++fmt)
+                  {
+                  if (*fmt != '%') { PUT(*fmt); continue; }
+                  ++fmt;
+                  char pad = ' ';
+                  int width = 0, prec = -1;
+                  if (*fmt == '0') { pad = '0'; ++fmt; }
+                  while (*fmt >= '0' && *fmt <= '9') width = width * 10 + *fmt++ - '0';
+                  if (*fmt == '.') { prec = 0; ++fmt; while (*fmt >= '0' && *fmt <= '9') prec = prec * 10 + *fmt++ - '0'; }
+                  while (*fmt == 'l' || *fmt == 'z') ++fmt;
+                  char tmp[16];
+                  const char* s = tmp;
+                  int n = 0;
+                  if (*fmt == 's')
+                      {
+                      s = va_arg(va, const char*);
+                      while (s[n] && (prec < 0 || n < prec)) ++n;
+                      }
+                  else if (*fmt == 'c') { tmp[0] = (char)va_arg(va, int); n = 1; }
+                  else if (*fmt == 'd' || *fmt == 'i' || *fmt == 'u' || *fmt == 'x' || *fmt == 'X')
+                      {
+                      unsigned v = va_arg(va, unsigned);
+                      const unsigned base = (*fmt == 'x' || *fmt == 'X') ? 16 : 10;
+                      const char* digits = (*fmt == 'X') ? "0123456789ABCDEF" : "0123456789abcdef";
+                      const int neg = (*fmt == 'd' || *fmt == 'i') && (int)v < 0;
+                      if (neg) v = 0u - v;
+                      char* e = tmp + sizeof(tmp);
+                      char* p = e;
+                      do { *--p = digits[v % base]; v /= base; } while (v);
+                      while (e - p < prec) *--p = '0';
+                      if (neg) *--p = '-';
+                      s = p;
+                      n = e - p;
+                      }
+                  else if (*fmt == '%') { tmp[0] = '%'; n = 1; }
+                  else break;
+                  for (int i = n; i < width; ++i) PUT(pad);
+                  for (int i = 0; i < n; ++i) PUT(s[i]);
+                  }
+              if (cap) out[len < cap ? len : cap - 1] = 0;
+          #undef PUT
+              return (int)len;
+              }
+          int snprintf(char* out, zsize n, const char* fmt, ...)
+              {
+              va_list va; va_start(va, fmt);
+              int r = vsnprintf(out, n, fmt, va);
+              va_end(va);
+              return r;
+              }
+          int sprintf(char* out, const char* fmt, ...)
+              {
+              va_list va; va_start(va, fmt);
+              int r = vsnprintf(out, 0x7fffffff, fmt, va);
+              va_end(va);
+              return r;
+              }
+          int printf(const char*, ...) { return 0; }
+          int fprintf(Z3File*, const char*, ...) { return 0; }
+
+          }  // extern "C"
+          Z3_EOF
+          mkdir -p s60v3/app
+          cat > s60v3/app/zelda3.h <<'Z3_EOF'
+          // zelda3.h - S60 3rd Edition front end (keypad) for the zelda3 C port.
+          #ifndef ZELDA3_S60_H
+          #define ZELDA3_S60_H
+
+          #include <aknapp.h>
+          #include <akndoc.h>
+          #include <aknappui.h>
+          #include <coecntrl.h>
+          #include <e32base.h>
+          #include <fbs.h>
+          #include <mdaaudiooutputstream.h>
+          #include <mda/common/audio.h>
+          #include "z3_platform.h"
+
+          const TUid KUidZelda3 = { (TInt32)0xA1A5B3DA };
+
+          class CZelda3Audio : public CBase, public MMdaAudioOutputStreamCallback
+              {
+          public:
+              static CZelda3Audio* NewL();
+              ~CZelda3Audio();
+              void Write(const TInt16* aSamples, TInt aBytes);
+              void Suspend();
+              void Resume();
+              void MaoscOpenComplete(TInt aError);
+              void MaoscBufferCopied(TInt aError, const TDesC8& aBuffer);
+              void MaoscPlayComplete(TInt aError);
+          private:
+              void OpenStream();
+              enum { KSlots = 4, KSlotBytes = 2400, KChunkFrames = 4 };
+              CMdaAudioOutputStream* iStream;
+              TMdaAudioDataSettings iSettings;
+              TBool iReady;
+              TBool iSuspended;
+              TBuf8<KSlotBytes> iAcc;
+              TBuf8<KSlotBytes> iSlot[KSlots];
+              TBool iBusy[KSlots];
+              };
+
+          class CZelda3Container : public CCoeControl
+              {
+          public:
+              static CZelda3Container* NewL(const TRect& aRect);
+              ~CZelda3Container();
+              void SetForeground(TBool aForeground);
+              void Draw(const TRect& aRect) const;
+              TKeyResponse OfferKeyEventL(const TKeyEvent& aKeyEvent, TEventCode aType);
+          private:
+              enum TMode { ELoading, EPlay, EMenu, EError };
+              enum TView { EKeysRight, EKeysLeft, EUpright };
+              void ConstructL(const TRect& aRect);
+              static TInt TickCb(TAny* aPtr);
+              static TInt InitCb(TAny* aPtr);
+              void Tick();
+              void DoInit();
+              TBool FindDataDir(TDes8& aPath);
+              void StartTimer();
+              void StopTimer();
+              TBool Landscape() const;
+              TInt PadForKey(TInt aScan) const;
+              void MenuActivate();
+              void Compose();                 // game / menu picture -> iGame
+              void Present();                 // iGame -> iOut (rotate or scale) and repaint
+              void Paint() const;
+              void Text(const char* aText, TInt aX, TInt aY, TInt aScale, TUint32 aColor);
+              void Fill(TInt aX, TInt aY, TInt aW, TInt aH, TUint32 aColor);
+
+              CFbsBitmap* iGame;              // 256x224, always upright in game coordinates
+              CFbsBitmap* iOut;               // what is blitted to the screen
+              CPeriodic* iTimer;
+              CIdle* iIdle;
+              CZelda3Audio* iAudio;
+              RFs iFs;
+
+              TMode iMode;
+              TView iView;
+              TBool iForeground;
+              TBool iSound;
+              TBool iShowFps;
+              TInt iMaxSkip;
+              TUint iLastTick;
+              TInt iAcc;                      // thousandths of an emulated frame that are due
+              TInt iPad;                      // keys held now
+              TInt iLatch;                    // keys pressed since the last emulated frame
+              TInt iMenuSel;
+              TInt iSlotNo;
+              TInt iSoftDown;
+              TInt iFps, iFpsCount;
+              TUint iFpsStart;
+              const char* iNote;
+              const char* iErr;
+              };
+
+          class CZelda3AppUi : public CAknAppUi
+              {
+          public:
+              void ConstructL();
+              ~CZelda3AppUi();
+              void HandleCommandL(TInt aCommand);
+              void HandleForegroundEventL(TBool aForeground);
+          private:
+              CZelda3Container* iContainer;
+              };
+
+          class CZelda3Document : public CAknDocument
+              {
+          public:
+              CZelda3Document(CEikApplication& aApp) : CAknDocument(aApp) {}
+          private:
+              CEikAppUi* CreateAppUiL();
+              };
+
+          class CZelda3Application : public CAknApplication
+              {
+          private:
+              CApaDocument* CreateDocumentL();
+              TUid AppDllUid() const;
+              };
+
+          #endif
+          Z3_EOF
+          mkdir -p s60v3/app
+          cat > s60v3/app/zelda3_app.cpp <<'Z3_EOF'
+          // Application, document, AppUi and entry point.
+          #include <eikstart.h>
+          #include <avkon.hrh>
+          #include <eikon.hrh>
+          #include <eikspane.h>
+          #include <eikbtgpc.h>
+          #include "zelda3.h"
+
+          CApaDocument* CZelda3Application::CreateDocumentL()
+              {
+              return new (ELeave) CZelda3Document(*this);
+              }
+
+          TUid CZelda3Application::AppDllUid() const
+              {
+              return KUidZelda3;
+              }
+
+          CEikAppUi* CZelda3Document::CreateAppUiL()
+              {
+              return new (ELeave) CZelda3AppUi;
+              }
+
+          void CZelda3AppUi::ConstructL()
+              {
+              BaseConstructL(CAknAppUi::EAknEnableSkin);
+              if (StatusPane())
+                  {
+                  StatusPane()->MakeVisible(EFalse);
+                  }
+              if (Cba())
+                  {
+                  Cba()->MakeVisible(EFalse);
+                  }
+              iContainer = CZelda3Container::NewL(ApplicationRect());
+              AddToStackL(iContainer);
+              }
+
+          CZelda3AppUi::~CZelda3AppUi()
+              {
+              if (iContainer)
+                  {
+                  RemoveFromStack(iContainer);
+                  delete iContainer;
+                  }
+              }
+
+          void CZelda3AppUi::HandleCommandL(TInt aCommand)
+              {
+              if (aCommand == EEikCmdExit || aCommand == EAknSoftkeyExit || aCommand == EAknCmdExit)
+                  {
+                  Exit();
+                  }
+              }
+
+          void CZelda3AppUi::HandleForegroundEventL(TBool aForeground)
+              {
+              CAknAppUi::HandleForegroundEventL(aForeground);
+              if (iContainer)
+                  {
+                  iContainer->SetForeground(aForeground);
+                  }
+              }
+
+          LOCAL_C CApaApplication* NewApplication()
+              {
+              return new CZelda3Application;
+              }
+
+          GLDEF_C TInt E32Main()
+              {
+              return EikStart::RunApplication(NewApplication);
+              }
+          Z3_EOF
+          mkdir -p s60v3/app
+          cat > s60v3/app/zelda3_audio.cpp <<'Z3_EOF'
+          // 16 kHz mono PCM through CMdaAudioOutputStream. The game stays silent if the phone refuses the format.
+          #include "zelda3.h"
+
+          CZelda3Audio* CZelda3Audio::NewL()
+              {
+              CZelda3Audio* self = new (ELeave) CZelda3Audio;
+              CleanupStack::PushL(self);
+              self->OpenStream();
+              CleanupStack::Pop(self);
+              return self;
+              }
+
+          CZelda3Audio::~CZelda3Audio()
+              {
+              if (iStream)
+                  {
+                  iStream->Stop();
+                  delete iStream;
+                  }
+              }
+
+          void CZelda3Audio::OpenStream()
+              {
+              iReady = EFalse;
+              delete iStream;
+              iStream = NULL;
+              TRAPD(err, iStream = CMdaAudioOutputStream::NewL(*this));
+              if (err == KErrNone && iStream)
+                  {
+                  iStream->Open(&iSettings);
+                  }
+              }
+
+          void CZelda3Audio::MaoscOpenComplete(TInt aError)
+              {
+              if (aError != KErrNone)
+                  {
+                  return;
+                  }
+              TRAPD(err, iStream->SetAudioPropertiesL(TMdaAudioDataSettings::ESampleRate16000Hz,
+                                                      TMdaAudioDataSettings::EChannelsMono));
+              if (err != KErrNone)
+                  {
+                  return;
+                  }
+              iStream->SetVolume(iStream->MaxVolume() / 2);
+              iAcc.Zero();
+              iReady = ETrue;
+              }
+
+          void CZelda3Audio::MaoscBufferCopied(TInt /*aError*/, const TDesC8& aBuffer)
+              {
+              for (TInt i = 0; i < KSlots; ++i)
+                  {
+                  if (iSlot[i].Ptr() == aBuffer.Ptr())
+                      {
+                      iBusy[i] = EFalse;
+                      }
+                  }
+              }
+
+          void CZelda3Audio::MaoscPlayComplete(TInt /*aError*/)
+              {
+              for (TInt i = 0; i < KSlots; ++i)
+                  {
+                  iBusy[i] = EFalse;
+                  }
+              }
+
+          void CZelda3Audio::Write(const TInt16* aSamples, TInt aBytes)
+              {
+              if (!iReady || iSuspended || aBytes <= 0)
+                  {
+                  return;
+                  }
+              if (iAcc.Length() + aBytes > KSlotBytes)
+                  {
+                  iAcc.Zero();
+                  }
+              iAcc.Append((const TUint8*)aSamples, aBytes);
+              if (iAcc.Length() < aBytes * KChunkFrames)
+                  {
+                  return;
+                  }
+              for (TInt i = 0; i < KSlots; ++i)
+                  {
+                  if (!iBusy[i])
+                      {
+                      iSlot[i].Copy(iAcc);
+                      iBusy[i] = ETrue;
+                      TRAPD(err, iStream->WriteL(iSlot[i]));
+                      if (err != KErrNone)
+                          {
+                          iBusy[i] = EFalse;
+                          }
+                      break;
+                      }
+                  }
+              iAcc.Zero();    // all slots busy: drop, keeps latency bounded
+              }
+
+          void CZelda3Audio::Suspend()
+              {
+              iSuspended = ETrue;
+              iReady = EFalse;
+              if (iStream)
+                  {
+                  iStream->Stop();
+                  }
+              }
+
+          void CZelda3Audio::Resume()
+              {
+              if (iSuspended)
+                  {
+                  iSuspended = EFalse;
+                  for (TInt i = 0; i < KSlots; ++i)
+                      {
+                      iBusy[i] = EFalse;
+                      }
+                  OpenStream();
+                  }
+              }
+          Z3_EOF
+          mkdir -p s60v3/app
+          cat > s60v3/app/zelda3_container.cpp <<'Z3_EOF'
+          // Game view, keypad input, menu. Everything is drawn into a 256x224 bitmap with an own 5x7 font and then
+          // rotated, so the whole UI reads correctly when the portrait E65 is held sideways at 1:1.
+          #include <eikon.hrh>
+          #include <eikenv.h>
+          #include <eikappui.h>
+          #include <w32std.h>
+          #include <e32std.h>
+          #include "zelda3.h"
+          #include "font5x7.h"
+
+          static const TInt KW = 256;
+          static const TInt KH = 224;
+          static const TInt KTickMicros = 15625;
+          static const TInt KStar = 42;
+
+          static const char* const kMenu[] =
+              { "RESUME", "SAVE STATE", "LOAD STATE", "SLOT", "SOUND", "FRAMESKIP", "SCREEN", "FPS", "RESET", "EXIT" };
+          enum { MResume, MSave, MLoad, MSlot, MSound, MSkip, MView, MFps, MReset, MExit, KMenuCount };
+
+          CZelda3Container* CZelda3Container::NewL(const TRect& aRect)
+              {
+              CZelda3Container* self = new (ELeave) CZelda3Container;     // CBase: zero initialised
+              CleanupStack::PushL(self);
+              self->ConstructL(aRect);
+              CleanupStack::Pop(self);
+              return self;
+              }
+
+          CZelda3Container::~CZelda3Container()
+              {
+              StopTimer();
+              delete iTimer;
+              delete iIdle;
+              delete iAudio;
+              delete iGame;
+              delete iOut;
+              Z3_Shutdown();
+              iFs.Close();
+              }
+
+          void CZelda3Container::ConstructL(const TRect& /*aRect*/)
+              {
+              CreateWindowL();
+              SetExtentToWholeScreen();
+              SetFocusing(ETrue);
+              User::LeaveIfError(iFs.Connect());
+
+              iForeground = ETrue;
+              iSound = ETrue;
+              iMaxSkip = 3;
+              iMode = ELoading;
+              iView = EKeysRight;
+
+              iGame = new (ELeave) CFbsBitmap;
+              User::LeaveIfError(iGame->Create(TSize(KW, KH), EColor16MU));
+              iOut = new (ELeave) CFbsBitmap;
+              // big enough for both layouts: 224x256 (rotated) and 240x210 (upright)
+              User::LeaveIfError(iOut->Create(TSize(240, 256), EColor16MU));
+
+              ActivateL();
+              Compose();
+              Present();
+              iTimer = CPeriodic::NewL(CActive::EPriorityIdle);           // idle priority: keys are never starved
+              iIdle = CIdle::NewL(CActive::EPriorityIdle);
+              iIdle->Start(TCallBack(InitCb, this));
+              }
+
+          TInt CZelda3Container::InitCb(TAny* aPtr)
+              {
+              static_cast<CZelda3Container*>(aPtr)->DoInit();
+              return 0;
+              }
+
+          // E: card first, then phone memory.
+          TBool CZelda3Container::FindDataDir(TDes8& aPath)
+              {
+              static const char* const dirs[] = { "E:\\zelda3", "C:\\Data\\zelda3", "F:\\zelda3" };
+              for (TInt i = 0; i < 3; ++i)
+                  {
+                  TPtrC8 dir((const TUint8*)dirs[i]);
+                  TFileName path;
+                  path.Copy(dir);
+                  path.Append(_L("\\zelda3_assets.bps"));
+                  TEntry entry;
+                  if (iFs.Entry(path, entry) == KErrNone)
+                      {
+                      aPath.Copy(dir);
+                      return ETrue;
+                      }
+                  }
+              return EFalse;
+              }
+
+          void CZelda3Container::DoInit()
+              {
+              TBuf8<64> path;
+              if (!FindDataDir(path))
+                  {
+                  iErr = "NO E:\\zelda3 FOLDER";
+                  iMode = EError;
+                  }
+              else if (Z3_Init((const char*)path.PtrZ()) != 0)
+                  {
+                  iErr = Z3_LastError();
+                  iMode = EError;
+                  }
+              else
+                  {
+                  if (Z3_AudioEnabled())
+                      {
+                      TRAPD(err, iAudio = CZelda3Audio::NewL());
+                      if (err != KErrNone)
+                          {
+                          iAudio = NULL;
+                          }
+                      }
+                  iSound = (iAudio != NULL);
+                  iMode = EPlay;
+                  StartTimer();
+                  }
+              Compose();
+              Present();
+              }
+
+          void CZelda3Container::StartTimer()
+              {
+              if (iTimer && !iTimer->IsActive())
+                  {
+                  iLastTick = User::NTickCount();
+                  iFpsStart = iLastTick;
+                  iAcc = 0;
+                  iTimer->Start(KTickMicros, KTickMicros, TCallBack(TickCb, this));
+                  }
+              }
+
+          void CZelda3Container::StopTimer()
+              {
+              if (iTimer)
+                  {
+                  iTimer->Cancel();
+                  }
+              }
+
+          void CZelda3Container::SetForeground(TBool aForeground)
+              {
+              iForeground = aForeground;
+              iPad = 0;
+              iLatch = 0;
+              iSoftDown = 0;
+              if (!aForeground)
+                  {
+                  StopTimer();
+                  if (iAudio)
+                      {
+                      iAudio->Suspend();
+                      }
+                  }
+              else
+                  {
+                  if (iAudio && iSound)
+                      {
+                      iAudio->Resume();
+                      }
+                  if (iMode == EPlay)
+                      {
+                      StartTimer();
+                      }
+                  }
+              }
+
+          TInt CZelda3Container::TickCb(TAny* aPtr)
+              {
+              static_cast<CZelda3Container*>(aPtr)->Tick();
+              return 1;
+              }
+
+          void CZelda3Container::Tick()
+              {
+              if (iMode != EPlay || !iForeground)
+                  {
+                  return;
+                  }
+              User::ResetInactivityTime();
+              const TUint now = User::NTickCount();
+              TInt elapsed = (TInt)(now - iLastTick);
+              iLastTick = now;
+              if (elapsed > 200)
+                  {
+                  elapsed = 200;
+                  }
+              iAcc += elapsed * 60;
+              TInt frames = iAcc / 1000;
+              if (frames <= 0)
+                  {
+                  return;
+                  }
+              iAcc -= frames * 1000;
+              if (frames > 1 + iMaxSkip)
+                  {
+                  frames = 1 + iMaxSkip;          // too slow: the game slows down instead of spiralling
+                  iAcc = 0;
+                  }
+              static TInt16 sound[1200];
+              for (TInt i = 0; i < frames; ++i)
+                  {
+                  const TInt pad = iPad | iLatch;
+                  iLatch = 0;
+                  if (Z3_RunFrame(pad) != 0)
+                      {
+                      iErr = "GAME STOPPED";
+                      iMode = EError;
+                      break;
+                      }
+                  if (iAudio && iSound)
+                      {
+                      const TInt n = Z3_RenderAudio(sound);
+                      iAudio->Write(sound, n * 2);
+                      }
+                  else
+                      {
+                      Z3_RenderAudio(sound);      // keeps the sound CPU state in step
+                      }
+                  }
+              ++iFpsCount;
+              if (now - iFpsStart >= 1000)
+                  {
+                  iFps = iFpsCount;
+                  iFpsCount = 0;
+                  iFpsStart = now;
+                  }
+              Compose();
+              Present();
+              }
+
+          // ---- drawing into the game bitmap -------------------------------------------
+          void CZelda3Container::Fill(TInt aX, TInt aY, TInt aW, TInt aH, TUint32 aColor)
+              {
+              const TInt stride = CFbsBitmap::ScanLineLength(KW, EColor16MU) / 4;
+              TUint32* px = iGame->DataAddress();                 // caller holds LockHeap
+              for (TInt y = aY; y < aY + aH && y < KH; ++y)
+                  {
+                  for (TInt x = aX; x < aX + aW && x < KW; ++x)
+                      {
+                      px[y * stride + x] = aColor;
+                      }
+                  }
+              }
+
+          void CZelda3Container::Text(const char* aText, TInt aX, TInt aY, TInt aScale, TUint32 aColor)
+              {
+              for (; *aText && aX + 5 * aScale <= KW; ++aText, aX += 6 * aScale)
+                  {
+                  TUint c = (TUint8)*aText;
+                  if (c < 32 || c > 126)
+                      {
+                      c = '?';
+                      }
+                  const unsigned char* g = kFont5x7[c - 32];
+                  for (TInt col = 0; col < 5; ++col)
+                      {
+                      for (TInt row = 0; row < 7; ++row)
+                          {
+                          if (g[col] & (1 << row))
+                              {
+                              Fill(aX + col * aScale, aY + row * aScale, aScale, aScale, aColor);
+                              }
+                          }
+                      }
+                  }
+              }
+
+          static void Number(char* aOut, TInt aValue)
+              {
+              aOut[0] = (char)('0' + (aValue / 10) % 10);
+              aOut[1] = (char)('0' + aValue % 10);
+              aOut[2] = 0;
+              }
+
+          void CZelda3Container::Compose()
+              {
+              iGame->LockHeap();
+              const TInt stride = CFbsBitmap::ScanLineLength(KW, EColor16MU);
+              if (iMode == EPlay)
+                  {
+                  Z3_DrawFrame((unsigned char*)iGame->DataAddress(), stride);
+                  if (iShowFps)
+                      {
+                      char n[4];
+                      Number(n, iFps);
+                      Text(n, 2, 2, 1, 0x00ffff00);
+                      }
+                  }
+              else
+                  {
+                  Fill(0, 0, KW, KH, 0);
+                  if (iMode == ELoading)
+                      {
+                      Text("LOADING ZELDA3...", 20, 104, 2, 0x00ffffff);
+                      }
+                  else if (iMode == EError)
+                      {
+                      Text("ERROR", 8, 40, 3, 0x00ff6060);
+                      Text(iErr, 8, 80, 1, 0x00ffffff);
+                      Text("Put into E:\\zelda3\\ :", 8, 104, 1, 0x00a0a0a0);
+                      Text("zelda3.sfc  (US ROM)", 8, 118, 1, 0x00a0a0a0);
+                      Text("zelda3_assets.bps", 8, 132, 1, 0x00a0a0a0);
+                      Text("Right soft key = exit", 8, 160, 1, 0x00a0a0a0);
+                      }
+                  else
+                      {
+                      for (TInt i = 0; i < KMenuCount; ++i)
+                          {
+                          const TUint32 color = (i == iMenuSel) ? 0x00ffff60 : 0x00c0c0c0;
+                          const TInt y = 8 + i * 18;
+                          Text(i == iMenuSel ? ">" : " ", 16, y, 2, color);
+                          Text(kMenu[i], 34, y, 2, color);
+                          char num[4];
+                          const char* value = 0;
+                          if (i == MSlot) { Number(num, iSlotNo); value = num; }
+                          if (i == MSkip) { Number(num, iMaxSkip); value = num; }
+                          if (i == MSound) { value = !iAudio ? "N/A" : iSound ? "ON" : "OFF"; }
+                          if (i == MView) { value = iView == EKeysRight ? "KEYS R" : iView == EKeysLeft ? "KEYS L" : "UPRIGHT"; }
+                          if (i == MFps) { value = iShowFps ? "ON" : "OFF"; }
+                          if (value)
+                              {
+                              Text(value, 168, y, 2, color);
+                              }
+                          }
+                      if (iNote)
+                          {
+                          Text(iNote, 16, 200, 2, 0x0060ff60);
+                          }
+                      }
+                  }
+              iGame->UnlockHeap();
+              }
+
+          // ---- screen -------------------------------------------------------------------
+          TBool CZelda3Container::Landscape() const
+              {
+              return Rect().Width() >= Rect().Height();
+              }
+
+          void CZelda3Container::Present()
+              {
+              if (!Landscape())
+                  {
+                  iOut->LockHeap();                               // one lock covers the whole FBServ heap
+                  const TUint32* src = iGame->DataAddress();
+                  TUint32* dst = iOut->DataAddress();
+                  const TInt ss = CFbsBitmap::ScanLineLength(KW, EColor16MU) / 4;
+                  const TInt ds = CFbsBitmap::ScanLineLength(240, EColor16MU) / 4;
+                  if (iView == EKeysRight)
+                      {
+                      for (TInt y = 0; y < 256; ++y)              // dest(x,y) = src(y, KH-1-x)
+                          {
+                          const TUint32* s = src + (KH - 1) * ss + y;
+                          TUint32* d = dst + y * ds;
+                          for (TInt x = 0; x < KH; ++x, s -= ss) d[x] = *s;
+                          }
+                      }
+                  else if (iView == EKeysLeft)
+                      {
+                      for (TInt y = 0; y < 256; ++y)              // dest(x,y) = src(KW-1-y, x)
+                          {
+                          const TUint32* s = src + (KW - 1 - y);
+                          TUint32* d = dst + y * ds;
+                          for (TInt x = 0; x < KH; ++x, s += ss) d[x] = *s;
+                          }
+                      }
+                  else
+                      {
+                      for (TInt y = 0; y < 210; ++y)              // 256x224 -> 240x210
+                          {
+                          const TUint32* s = src + ((y * 16) / 15) * ss;
+                          TUint32* d = dst + y * ds;
+                          for (TInt x = 0; x < 240; ++x) d[x] = s[(x * 16) / 15];
+                          }
+                      }
+                  iOut->UnlockHeap();
+                  }
+              ActivateGc();
+              RWindow& win = Window();
+              win.Invalidate(Rect());
+              win.BeginRedraw(Rect());
+              Paint();
+              win.EndRedraw();
+              DeactivateGc();
+              }
+
+          void CZelda3Container::Paint() const
+              {
+              CWindowGc& gc = SystemGc();
+              const TRect r = Rect();
+              TSize size(KW, KH);
+              if (!Landscape())
+                  {
+                  size = (iView == EUpright) ? TSize(240, 210) : TSize(KH, KW);
+                  }
+              const TPoint tl((r.Width() - size.iWidth) / 2, (r.Height() - size.iHeight) / 2);
+              // black borders only around the picture, so the picture itself does not flicker
+              gc.SetPenStyle(CGraphicsContext::ENullPen);
+              gc.SetBrushStyle(CGraphicsContext::ESolidBrush);
+              gc.SetBrushColor(KRgbBlack);
+              gc.DrawRect(TRect(0, 0, r.Width(), tl.iY));
+              gc.DrawRect(TRect(0, tl.iY + size.iHeight, r.Width(), r.Height()));
+              gc.DrawRect(TRect(0, tl.iY, tl.iX, tl.iY + size.iHeight));
+              gc.DrawRect(TRect(tl.iX + size.iWidth, tl.iY, r.Width(), tl.iY + size.iHeight));
+              gc.BitBlt(tl, Landscape() ? iGame : iOut, TRect(TPoint(0, 0), size));
+              }
+
+          void CZelda3Container::Draw(const TRect& /*aRect*/) const
+              {
+              Paint();
+              }
+
+          // ---- input --------------------------------------------------------------------
+          TInt CZelda3Container::PadForKey(TInt aScan) const
+              {
+              // physical d-pad: 0 up, 1 right, 2 down, 3 left
+              TInt dir = -1;
+              switch (aScan)
+                  {
+                  case EStdKeyUpArrow:    dir = 0; break;
+                  case EStdKeyRightArrow: dir = 1; break;
+                  case EStdKeyDownArrow:  dir = 2; break;
+                  case EStdKeyLeftArrow:  dir = 3; break;
+                  // SNES names: B = sword, A = action/run, Y = item, X = map
+                  case EStdKeyDevice3: case '5': return Z3_PAD_B;
+                  case '0': case '2': case '8':  return Z3_PAD_A;
+                  case '4': case '7':            return Z3_PAD_Y;
+                  case '6': case '9':            return Z3_PAD_X;
+                  case '1':                      return Z3_PAD_L;
+                  case '3':                      return Z3_PAD_R;
+                  case KStar: case EStdKeyNkpAsterisk: return Z3_PAD_SELECT;
+                  case EStdKeyHash: case EStdKeyDevice1: return Z3_PAD_START;
+                  default: return 0;
+                  }
+              if (!Landscape())
+                  {
+                  if (iView == EKeysRight) dir = (dir + 3) & 3;       // phone up = game left
+                  else if (iView == EKeysLeft) dir = (dir + 1) & 3;   // phone up = game right
+                  }
+              static const TInt bits[4] = { Z3_PAD_UP, Z3_PAD_RIGHT, Z3_PAD_DOWN, Z3_PAD_LEFT };
+              return bits[dir];
+              }
+
+          TKeyResponse CZelda3Container::OfferKeyEventL(const TKeyEvent& aKey, TEventCode aType)
+              {
+              const TInt sc = aKey.iScanCode;
+
+              // left soft key: menu (on release, so the menu does not see its own opener)
+              if (sc == EStdKeyDevice0 && iMode != EError)
+                  {
+                  if (aType == EEventKeyDown)
+                      {
+                      iSoftDown = 1;
+                      }
+                  else if (aType == EEventKeyUp && iSoftDown && iMode != ELoading)
+                      {
+                      iSoftDown = 0;
+                      iPad = 0;
+                      iLatch = 0;
+                      iNote = 0;
+                      if (iMode == EPlay)
+                          {
+                          iMode = EMenu;
+                          iMenuSel = 0;
+                          StopTimer();
+                          }
+                      else
+                          {
+                          iMode = EPlay;
+                          StartTimer();
+                          }
+                      Compose();
+                      Present();
+                      }
+                  return EKeyWasConsumed;
+                  }
+
+              if (iMode == EError)
+                  {
+                  if (sc == EStdKeyDevice1 && aType == EEventKeyUp)
+                      {
+                      iEikonEnv->EikAppUi()->HandleCommandL(EEikCmdExit);
+                      }
+                  return EKeyWasConsumed;
+                  }
+
+              if (iMode == EMenu)
+                  {
+                  if (aType == EEventKey)
+                      {
+                      // the d-pad follows the picture
+                      const TInt bit = PadForKey(sc);
+                      if (bit == Z3_PAD_UP || bit == Z3_PAD_DOWN)
+                          {
+                          iMenuSel = (iMenuSel + (bit == Z3_PAD_UP ? KMenuCount - 1 : 1)) % KMenuCount;
+                          iNote = 0;
+                          Compose();
+                          Present();
+                          }
+                      else if (sc == EStdKeyDevice3 || sc == '5' || sc == EStdKeyEnter)
+                          {
+                          MenuActivate();
+                          }
+                      }
+                  return EKeyWasConsumed;
+                  }
+
+              const TInt bit = PadForKey(sc);
+              if (!bit)
+                  {
+                  return EKeyWasNotConsumed;
+                  }
+              if (aType == EEventKeyDown)
+                  {
+                  iPad |= bit;
+                  iLatch |= bit;
+                  }
+              else if (aType == EEventKeyUp)
+                  {
+                  iPad &= ~bit;
+                  }
+              return EKeyWasConsumed;
+              }
+
+          void CZelda3Container::MenuActivate()
+              {
+              iNote = 0;
+              switch (iMenuSel)
+                  {
+                  case MResume:
+                      iMode = EPlay;
+                      StartTimer();
+                      break;
+                  case MSave:  Z3_Command(Z3_CMD_SAVE, iSlotNo); iNote = "SAVED"; break;
+                  case MLoad:  Z3_Command(Z3_CMD_LOAD, iSlotNo); iNote = "LOADED"; break;
+                  case MSlot:  iSlotNo = (iSlotNo + 1) % 10; break;
+                  case MSound: if (iAudio) iSound = !iSound; break;
+                  case MSkip:  iMaxSkip = (iMaxSkip + 1) % 7; break;
+                  case MView:  iView = (TView)((iView + 1) % 3); break;
+                  case MFps:   iShowFps = !iShowFps; break;
+                  case MReset: Z3_Command(Z3_CMD_RESET, 0); iNote = "RESET"; break;
+                  case MExit:
+                      iEikonEnv->EikAppUi()->HandleCommandL(EEikCmdExit);
+                      return;
+                  }
+              Compose();
+              Present();
+              }
+          Z3_EOF
+          mkdir -p s60v3/compat
+          cat > s60v3/compat/SDL.h <<'Z3_EOF'
+          // SDL stand-in: only what config.c needs.
+          #ifndef Z3_COMPAT_SDL_H
+          #define Z3_COMPAT_SDL_H
+          #include <stdint.h>
+          #include <stdbool.h>
+          #include <SDL_keycode.h>
+          typedef struct SDL_Window SDL_Window;
+          #endif
+          Z3_EOF
+          mkdir -p s60v3/compat
+          cat > s60v3/compat/SDL_keycode.h <<'Z3_EOF'
+          // Minimal SDL key definitions so config.c/config.h build without SDL (Symbian port).
+          #ifndef Z3_COMPAT_SDL_KEYCODE_H
+          #define Z3_COMPAT_SDL_KEYCODE_H
+
+          typedef int SDL_Keycode;
+          typedef int SDL_Keymod;
+
+          #define SDLK_SCANCODE_MASK (1 << 30)
+          #define Z3_SC(x) ((x) | SDLK_SCANCODE_MASK)
+
+          enum {
+            SDLK_UNKNOWN = 0,
+            SDLK_RETURN = 13,
+            SDLK_TAB = 9,
+            SDLK_a = 97, SDLK_c = 99, SDLK_e = 101, SDLK_f = 102, SDLK_k = 107, SDLK_l = 108,
+            SDLK_o = 111, SDLK_p = 112, SDLK_r = 114, SDLK_s = 115, SDLK_t = 116, SDLK_v = 118,
+            SDLK_w = 119, SDLK_x = 120, SDLK_z = 122,
+            SDLK_F1 = Z3_SC(58), SDLK_F2 = Z3_SC(59), SDLK_F3 = Z3_SC(60), SDLK_F4 = Z3_SC(61),
+            SDLK_F5 = Z3_SC(62), SDLK_F6 = Z3_SC(63), SDLK_F7 = Z3_SC(64), SDLK_F8 = Z3_SC(65),
+            SDLK_F9 = Z3_SC(66), SDLK_F10 = Z3_SC(67),
+            SDLK_RIGHT = Z3_SC(79), SDLK_LEFT = Z3_SC(80), SDLK_DOWN = Z3_SC(81), SDLK_UP = Z3_SC(82),
+            SDLK_LCTRL = Z3_SC(224), SDLK_LSHIFT = Z3_SC(225), SDLK_LALT = Z3_SC(226),
+            SDLK_RCTRL = Z3_SC(228), SDLK_RSHIFT = Z3_SC(229), SDLK_RALT = Z3_SC(230)
+          };
+
+          enum { KMOD_SHIFT = 0x0003, KMOD_CTRL = 0x00c0, KMOD_ALT = 0x0300 };
+
+          // Only single characters are understood; the Symbian front end does not use the .ini key map.
+          static inline SDL_Keycode SDL_GetKeyFromName(const char *name) {
+            if (name && name[0] && !name[1]) {
+              char c = name[0];
+              if (c >= 65 && c <= 90) c = (char)(c + 32);
+              return (SDL_Keycode)c;
+            }
+            return SDLK_UNKNOWN;
+          }
+
+          #endif
+          Z3_EOF
+          mkdir -p s60v3/compat
+          cat > s60v3/compat/assert.h <<'Z3_EOF'
+          #define assert(x) ((void)0)
+          Z3_EOF
+          mkdir -p s60v3/compat
+          cat > s60v3/compat/limits.h <<'Z3_EOF'
+          #ifndef Z3_LIMITS_H
+          #define Z3_LIMITS_H
+          #define CHAR_BIT 8
+          #define INT_MAX 2147483647
+          #define INT_MIN (-INT_MAX - 1)
+          #define UINT_MAX 4294967295u
+          #endif
+          Z3_EOF
+          mkdir -p s60v3/compat
+          cat > s60v3/compat/stdarg.h <<'Z3_EOF'
+          #ifndef Z3_STDARG_H
+          #define Z3_STDARG_H
+          typedef __builtin_va_list va_list;
+          #define va_start(v, l) __builtin_va_start(v, l)
+          #define va_end(v) __builtin_va_end(v)
+          #define va_arg(v, t) __builtin_va_arg(v, t)
+          #define va_copy(d, s) __builtin_va_copy(d, s)
+          #endif
+          Z3_EOF
+          mkdir -p s60v3/compat
+          cat > s60v3/compat/stdbool.h <<'Z3_EOF'
+          #ifndef Z3_STDBOOL_H
+          #define Z3_STDBOOL_H
+          #define bool _Bool
+          #define true 1
+          #define false 0
+          #endif
+          Z3_EOF
+          mkdir -p s60v3/compat
+          cat > s60v3/compat/stddef.h <<'Z3_EOF'
+          #ifndef Z3_STDDEF_H
+          #define Z3_STDDEF_H
+          typedef __SIZE_TYPE__ size_t;
+          typedef __PTRDIFF_TYPE__ ptrdiff_t;
+          #define NULL ((void*)0)
+          #define offsetof(t, m) __builtin_offsetof(t, m)
+          #endif
+          Z3_EOF
+          mkdir -p s60v3/compat
+          cat > s60v3/compat/stdint.h <<'Z3_EOF'
+          #ifndef Z3_STDINT_H
+          #define Z3_STDINT_H
+          typedef signed char int8_t;       typedef unsigned char uint8_t;
+          typedef short int16_t;            typedef unsigned short uint16_t;
+          typedef int int32_t;              typedef unsigned int uint32_t;
+          typedef long long int64_t;        typedef unsigned long long uint64_t;
+          typedef __PTRDIFF_TYPE__ intptr_t; typedef __SIZE_TYPE__ uintptr_t;
+          #define UINT16_MAX 65535
+          #define UINT32_MAX 4294967295u
+          #define INT32_MAX 2147483647
+          #endif
+          Z3_EOF
+          mkdir -p s60v3/compat
+          cat > s60v3/compat/stdio.h <<'Z3_EOF'
+          #ifndef Z3_STDIO_H
+          #define Z3_STDIO_H
+          #include <stddef.h>
+          #include <stdarg.h>
+          typedef struct Z3File FILE;
+          #define SEEK_SET 0
+          #define SEEK_CUR 1
+          #define SEEK_END 2
+          #define stdout ((FILE*)0)
+          #define stderr ((FILE*)0)
+          FILE *fopen(const char *name, const char *mode);
+          int fclose(FILE *f);
+          size_t fread(void *p, size_t size, size_t n, FILE *f);
+          size_t fwrite(const void *p, size_t size, size_t n, FILE *f);
+          int fseek(FILE *f, long off, int whence);
+          long ftell(FILE *f);
+          void rewind(FILE *f);
+          #define _IOFBF 0
+          int setvbuf(FILE *f, char *buf, int mode, size_t n);
+          int fflush(FILE *f);
+          int fputc(int c, FILE *f);
+          int fputs(const char *s, FILE *f);
+          int puts(const char *s);
+          int remove(const char *name);
+          int rename(const char *from, const char *to);
+          int printf(const char *fmt, ...);
+          int fprintf(FILE *f, const char *fmt, ...);
+          int sprintf(char *out, const char *fmt, ...);
+          int snprintf(char *out, size_t n, const char *fmt, ...);
+          int vsnprintf(char *out, size_t n, const char *fmt, va_list va);
+          #endif
+          Z3_EOF
+          mkdir -p s60v3/compat
+          cat > s60v3/compat/stdlib.h <<'Z3_EOF'
+          #ifndef Z3_STDLIB_H
+          #define Z3_STDLIB_H
+          #include <stddef.h>
+          void *malloc(size_t n);
+          void *calloc(size_t n, size_t m);
+          void *realloc(void *p, size_t n);
+          void free(void *p);
+          int atoi(const char *s);
+          long strtol(const char *s, char **end, int base);
+          void exit(int code) __attribute__((noreturn));
+          #endif
+          Z3_EOF
+          mkdir -p s60v3/compat
+          cat > s60v3/compat/string.h <<'Z3_EOF'
+          #ifndef Z3_STRING_H
+          #define Z3_STRING_H
+          #include <stddef.h>
+          void *memcpy(void *d, const void *s, size_t n);
+          void *memmove(void *d, const void *s, size_t n);
+          void *memset(void *d, int c, size_t n);
+          int memcmp(const void *a, const void *b, size_t n);
+          void *memchr(const void *s, int c, size_t n);
+          size_t strlen(const char *s);
+          int strcmp(const char *a, const char *b);
+          int strncmp(const char *a, const char *b, size_t n);
+          char *strchr(const char *s, int c);
+          char *strrchr(const char *s, int c);
+          char *strcpy(char *d, const char *s);
+          char *strncpy(char *d, const char *s, size_t n);
+          char *strdup(const char *s);
+          #endif
+          Z3_EOF
+          mkdir -p s60v3/compat/sys
+          cat > s60v3/compat/sys/stat.h <<'Z3_EOF'
+
+          Z3_EOF
+          mkdir -p s60v3/compat/sys
+          cat > s60v3/compat/sys/types.h <<'Z3_EOF'
+
+          Z3_EOF
+          mkdir -p s60v3/compat
+          cat > s60v3/compat/unistd.h <<'Z3_EOF'
+          #include <stddef.h>
+          Z3_EOF
+          mkdir -p s60v3/core
+          cat > s60v3/core/opus_stub.c <<'Z3_EOF'
+          // MSU (Opus) audio is not supported on Symbian: link-time stubs for audio.c.
+          #include <stdarg.h>
+          #include <stddef.h>
+          #include "third_party/opus-1.3.1-stripped/opus.h"
+
+          OpusDecoder *opus_decoder_create(opus_int32 Fs, int channels, int *error) {
+            (void)Fs; (void)channels;
+            if (error) *error = OPUS_ALLOC_FAIL;
+            return NULL;
+          }
+
+          void opus_decoder_destroy(OpusDecoder *st) {
+            (void)st;
+          }
+
+          int opus_decoder_ctl(OpusDecoder *st, int request, ...) {
+            (void)st; (void)request;
+            return OPUS_UNIMPLEMENTED;
+          }
+
+          int opus_decode(OpusDecoder *st, const unsigned char *data, opus_int32 len,
+                          opus_int16 *pcm, int frame_size, int decode_fec) {
+            (void)st; (void)data; (void)len; (void)pcm; (void)frame_size; (void)decode_fec;
+            return OPUS_UNIMPLEMENTED;
+          }
+          Z3_EOF
+          mkdir -p s60v3/core
+          cat > s60v3/core/z3_platform.c <<'Z3_EOF'
+          // z3_platform.c - replaces src/main.c on S60v3: no SDL, the front end drives the frame loop.
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+
+          #include "snes/ppu.h"
+          #include "src/types.h"
+          #include "src/variables.h"
+          #include "src/zelda_rtl.h"
+          #include "src/zelda_cpu_infra.h"
+          #include "src/config.h"
+          #include "src/assets.h"
+          #include "src/load_gfx.h"
+          #include "src/util.h"
+          #include "src/audio.h"
+          #include "z3_platform.h"
+
+          /* 220 MHz ARM9: fixed 16 kHz mono output */
+          enum { kFreq = 16000, kChannels = 1 };
+
+          static int g_inited;
+          static char g_err[160];
+
+          static int g_snes_width, g_snes_height;
+          static int g_ppu_render_flags;
+          static int g_frames_per_block;
+          static int g_audio_channels;
+          static int g_audio_enabled;
+
+          const uint8 *g_asset_ptrs[kNumberOfAssets];
+          uint32 g_asset_sizes[kNumberOfAssets];
+
+          /* implemented by the front end: never returns */
+          extern void z3_fatal(const char *msg);
+          extern void z3_set_basedir(const char *dir);
+
+          void NORETURN Die(const char *error) {
+            z3_fatal(error ? error : "error");
+            for (;;) {}
+          }
+
+          static int FileExists(const char *name) {
+            FILE *f = fopen(name, "rb");
+            if (!f) return 0;
+            fclose(f);
+            return 1;
+          }
+
+          static int Fail(const char *msg) {
+            strncpy(g_err, msg, sizeof(g_err) - 1);
+            g_err[sizeof(g_err) - 1] = 0;
+            return -1;
+          }
+
+          // The front end is single threaded: audio is rendered from the frame loop, so no locking.
+          void ZeldaApuLock() {}
+          void ZeldaApuUnlock() {}
+
+          const char *Z3_LastError(void) { return g_err; }
+          int Z3_Width(void) { return g_snes_width; }
+          int Z3_Height(void) { return g_snes_height; }
+          int Z3_AudioRate(void) { return g_config.audio_freq; }
+          int Z3_AudioChannels(void) { return g_audio_channels; }
+          int Z3_AudioFrames(void) { return g_frames_per_block; }
+          int Z3_AudioEnabled(void) { return g_audio_enabled; }
+
+          MemBlk FindInAssetArray(int asset, int idx) {
+            return FindIndexInMemblk((MemBlk) { g_asset_ptrs[asset], g_asset_sizes[asset] }, idx);
+          }
+
+          static uint32 ReadLE32(const uint8 *p) {
+            return (uint32)p[0] | ((uint32)p[1] << 8) | ((uint32)p[2] << 16) | ((uint32)p[3] << 24);
+          }
+
+          // Same logic as LoadAssets() in main.c: zelda3_assets.dat, or zelda3_assets.bps applied to zelda3.sfc.
+          static void LoadAssets(void) {
+            size_t length = 0;
+            uint8 *data = ReadWholeFile("zelda3_assets.dat", &length);
+            if (!data) {
+              size_t bps_length = 0, bps_src_length = 0;
+              uint8 *bps = ReadWholeFile("zelda3_assets.bps", &bps_length);
+              if (!bps)
+                Die("zelda3_assets.dat / zelda3_assets.bps not found in the game folder.");
+              uint8 *bps_src = ReadWholeFile("zelda3.sfc", &bps_src_length);
+              if (!bps_src)
+                Die("zelda3.sfc (US ROM) not found in the game folder.");
+              data = ApplyBps(bps_src, bps_src_length, bps, bps_length, &length);
+              free(bps);
+              free(bps_src);
+              if (!data)
+                Die("zelda3_assets.bps does not match this zelda3.sfc. Use the US ROM.");
+            }
+            static const char kAssetsSig[] = { kAssets_Sig };
+            if (length < 16 + 32 + 32 + 8 + kNumberOfAssets * 4 ||
+                memcmp(data, kAssetsSig, 48) != 0 ||
+                ReadLE32(data + 80) != kNumberOfAssets)
+              Die("Invalid assets file.");
+            uint32 offset = 88 + kNumberOfAssets * 4 + ReadLE32(data + 84);
+            for (size_t i = 0; i < kNumberOfAssets; i++) {
+              uint32 size = ReadLE32(data + 88 + i * 4);
+              offset = (offset + 3) & ~3u;
+              if ((uint64)offset + size > length)
+                Die("Assets file is corrupt.");
+              g_asset_sizes[i] = size;
+              g_asset_ptrs[i] = data + offset;
+              offset += size;
+            }
+            if (g_config.features0 & kFeatures0_DimFlashes) {  // patch dungeon floor palettes
+              kPalette_DungBgMain[0x484] = 0x70;
+              kPalette_DungBgMain[0x485] = 0x95;
+              kPalette_DungBgMain[0x486] = 0x57;
+            }
+          }
+
+          int Z3_Init(const char *basedir) {
+            if (g_inited) return 0;
+            g_err[0] = 0;
+            z3_set_basedir(basedir);
+            if (!FileExists("zelda3_assets.dat")) {
+              if (!FileExists("zelda3_assets.bps")) return Fail("NO ZELDA3_ASSETS.BPS");
+              if (!FileExists("zelda3.sfc")) return Fail("NO ZELDA3.SFC (US ROM)");
+            }
+
+            ParseConfigFile(NULL);
+            g_config.audio_freq = kFreq;
+            g_config.audio_channels = kChannels;
+            g_config.extended_aspect_ratio = 0;  /* 320x240 screen */
+            g_config.extend_y = 0;
+
+            LoadAssets();
+            ZeldaInitialize();
+
+            g_zenv.ppu->extraLeftRight = UintMin(g_config.extended_aspect_ratio, kPpuExtraLeftRight);
+            g_snes_width = g_config.extended_aspect_ratio * 2 + 256;
+            g_snes_height = g_config.extend_y ? 240 : 224;
+
+            g_wanted_zelda_features = g_config.features0;
+            g_ppu_render_flags = g_config.new_renderer * kPpuRenderFlags_NewRenderer |
+                                 g_config.extend_y * kPpuRenderFlags_Height240 |
+                                 g_config.no_sprite_limits * kPpuRenderFlags_NoSpriteLimits;
+            // enhanced mode7 (4x4 scale) and MSU are not supported on this front end.
+            ZeldaEnableMsu(0);
+            ZeldaSetLanguage(g_config.language);
+
+            g_audio_enabled = g_config.enable_audio;
+            g_audio_channels = g_config.audio_channels;
+            g_frames_per_block = (534 * g_config.audio_freq) / 32000;
+
+            ZeldaReadSram();
+            g_inited = 1;
+            return 0;
+          }
+
+          int Z3_RunFrame(int pad_bits) {
+            if (!g_inited) return -1;
+            ZeldaRunFrame(pad_bits);
+            return 0;
+          }
+
+          int Z3_DrawFrame(unsigned char *pixels, int pitch) {
+            if (!g_inited) return -1;
+            ZeldaDrawPpuFrame(pixels, (size_t)pitch, g_ppu_render_flags);
+            return 0;
+          }
+
+          int Z3_RenderAudio(short *out) {
+            if (!g_inited) return 0;
+            ZeldaRenderAudio((int16 *)out, g_frames_per_block, g_audio_channels);
+            ZeldaDiscardUnusedAudioFrames();
+            return g_frames_per_block;
+          }
+
+          void Z3_Command(int cmd, int arg) {
+            if (!g_inited) return;
+            switch (cmd) {
+            case Z3_CMD_RESET: ZeldaReset(true); break;
+            case Z3_CMD_SAVE: SaveLoadSlot(kSaveLoad_Save, arg); break;
+            case Z3_CMD_LOAD: SaveLoadSlot(kSaveLoad_Load, arg); break;
+            case Z3_CMD_CHEAT_LIFE: PatchCommand(0x77 /* w */); break;
+            case Z3_CMD_CHEAT_EQUIP: PatchCommand(0x57 /* W */); break;
+            default: break;
+            }
+          }
+
+          void Z3_Shutdown(void) {
+            g_inited = 0;
+          }
+          Z3_EOF
+          mkdir -p s60v3/core
+          cat > s60v3/core/z3_platform.h <<'Z3_EOF'
+          // z3_platform.h - C interface between the zelda3 core and the Symbian front end.
+          #ifndef Z3_PLATFORM_H
+          #define Z3_PLATFORM_H
+
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+
+          /* SNES joypad bit layout (same as g_input1_state in the desktop build). */
+          enum {
+            Z3_PAD_B = 1 << 0, Z3_PAD_Y = 1 << 1, Z3_PAD_SELECT = 1 << 2, Z3_PAD_START = 1 << 3,
+            Z3_PAD_UP = 1 << 4, Z3_PAD_DOWN = 1 << 5, Z3_PAD_LEFT = 1 << 6, Z3_PAD_RIGHT = 1 << 7,
+            Z3_PAD_A = 1 << 8, Z3_PAD_X = 1 << 9, Z3_PAD_L = 1 << 10, Z3_PAD_R = 1 << 11
+          };
+
+          enum { Z3_CMD_RESET = 1, Z3_CMD_SAVE = 2, Z3_CMD_LOAD = 3, Z3_CMD_CHEAT_LIFE = 4, Z3_CMD_CHEAT_EQUIP = 5 };
+
+          /* Load config + assets, start the game. basedir is a path such as "E:/zelda3".
+             Returns 0 on success; otherwise Z3_LastError() describes what went wrong. */
+          int Z3_Init(const char *basedir);
+          const char *Z3_LastError(void);
+
+          int Z3_Width(void);          /* output size in pixels */
+          int Z3_Height(void);
+          int Z3_AudioRate(void);      /* Hz */
+          int Z3_AudioChannels(void);  /* 1 or 2 */
+          int Z3_AudioFrames(void);    /* sample frames produced per emulated frame */
+          int Z3_AudioEnabled(void);
+
+          /* One emulated frame. Returns 0, or -1 if the game aborted. */
+          int Z3_RunFrame(int pad_bits);
+          /* Renders the current PPU state into a 32-bit 0x00RRGGBB buffer. */
+          int Z3_DrawFrame(unsigned char *pixels, int pitch);
+          /* Renders one frame of audio; out holds Z3_AudioFrames()*Z3_AudioChannels() samples. */
+          int Z3_RenderAudio(short *out);
+
+          void Z3_Command(int cmd, int arg);
+          void Z3_Shutdown(void);
+
+          #ifdef __cplusplus
+          }
+          #endif
+          #endif
+          Z3_EOF
+          mkdir -p s60v3/data
+          cat > s60v3/data/zelda3.rss <<'Z3_EOF'
+          NAME ZEL3
+
+          #include <eikon.rh>
+          #include <avkon.rh>
+          #include <avkon.rsg>
+          #include <appinfo.rh>
+
+          RESOURCE RSS_SIGNATURE { }
+
+          RESOURCE TBUF r_default_document_name { buf = ""; }
+
+          RESOURCE EIK_APP_INFO
+              {
+              }
+
+          RESOURCE LOCALISABLE_APP_INFO r_localisable_app_info
+              {
+              short_caption = "Zelda3";
+              caption_and_icon = CAPTION_AND_ICON_INFO
+                  {
+                  caption = "Zelda3";
+                  number_of_icons = 0;
+                  };
+              }
+          Z3_EOF
+          mkdir -p s60v3/data
+          cat > s60v3/data/zelda3_reg.rss <<'Z3_EOF'
+          #include <appinfo.rh>
+          #include <zelda3.rsg>
+
+          UID2 KUidAppRegistrationResourceFile
+          UID3 0xA1A5B3DA
+
+          RESOURCE APP_REGISTRATION_INFO
+              {
+              app_file = "zelda3";
+              localisable_resource_file = "\\resource\\apps\\zelda3";
+              localisable_resource_id = R_LOCALISABLE_APP_INFO;
+              embeddability = KAppNotEmbeddable;
+              newfile = KAppDoesNotSupportNewFile;
+              }
+          Z3_EOF
+          mkdir -p s60v3/group
+          cat > s60v3/group/bld.inf <<'Z3_EOF'
+          PRJ_PLATFORMS
+          ARMV5 GCCE
+
+          PRJ_MMPFILES
+          zelda3core.mmp
+          zelda3.mmp
+          Z3_EOF
+          mkdir -p s60v3/group
+          cat > s60v3/group/zelda3.mmp <<'Z3_EOF'
+          // Zelda3 for S60 3rd Edition (Nokia E65 and friends): the Symbian front end.
+          TARGET          zelda3.exe
+          TARGETTYPE      exe
+          UID             0x100039CE 0xA1A5B3DA
+          SECUREID        0xA1A5B3DA
+          VENDORID        0
+          CAPABILITY      NONE
+          ALWAYS_BUILD_AS_ARM
+
+          EPOCSTACKSIZE   0x14000
+          EPOCHEAPSIZE    0x200000 0x1800000
+
+          SOURCEPATH      ../app
+          SOURCE          zelda3_app.cpp
+          SOURCE          zelda3_container.cpp
+          SOURCE          zelda3_audio.cpp
+          SOURCE          z3_libc.cpp
+          SOURCE          z3_fatal.cpp
+          SOURCE          aeabi_div.cpp
+
+          USERINCLUDE     ../app
+          USERINCLUDE     ../core
+          SYSTEMINCLUDE   /epoc32/include
+          SYSTEMINCLUDE   /epoc32/include/mw
+          SYSTEMINCLUDE   /epoc32/include/platform
+          SYSTEMINCLUDE   /epoc32/include/platform/mw
+          SYSTEMINCLUDE   /epoc32/include/app
+
+          SOURCEPATH      ../data
+          START RESOURCE  zelda3.rss
+          HEADER
+          TARGETPATH      /resource/apps
+          END
+
+          START RESOURCE  zelda3_reg.rss
+          TARGETPATH      /private/10003a3f/import/apps
+          END
+
+          STATICLIBRARY   zelda3core.lib
+          LIBRARY         euser.lib apparc.lib cone.lib eikcore.lib avkon.lib eikcoctl.lib
+          LIBRARY         form.lib fbscli.lib bitgdi.lib gdi.lib ws32.lib efsrv.lib
+          LIBRARY         mediaclientaudiostream.lib
+
+          OPTION          GCCE -O2 -fno-strict-aliasing -fno-rtti
+          Z3_EOF
+          mkdir -p s60v3/group
+          cat > s60v3/group/zelda3core.mmp.in <<'Z3_EOF'
+          // The game itself: plain C against the small headers in ../compat (no Open C / ESTLIB).
+          TARGET          zelda3core.lib
+          TARGETTYPE      lib
+          ALWAYS_BUILD_AS_ARM
+
+          MACRO           NDEBUG
+          MACRO           SYSTEM_VOLUME_MIXER_AVAILABLE=0
+
+          SOURCEPATH      ../core
+          SOURCE          z3_platform.c
+          SOURCE          opus_stub.c
+
+          @CORE_SOURCES@
+          USERINCLUDE     ../compat
+          USERINCLUDE     ../core
+          USERINCLUDE     ../..
+          SYSTEMINCLUDE   ../compat
+
+          OPTION          GCCE -std=gnu99 -O3 -fno-strict-aliasing -fwrapv -fomit-frame-pointer -w
+          Z3_EOF
+          mkdir -p s60v3/sis
+          cat > s60v3/sis/zelda3.pkg <<'Z3_EOF'
+          ; Zelda3 for S60 3rd Edition. $(EPOCROOT)/$(PLATFORM)/$(TARGET) are substituted by the workflow.
+          &EN
+          #{"Zelda3"},(0xA1A5B3DA),1,0,0
+
+          %{"Zelda3 S60v3 port"}
+          :"S60v3 port"
+
+          [0x101F7961], 0, 0, 0, {"S60ProductID"}
+          [0x102032BE], 0, 0, 0, {"S60ProductID"}
+          [0x102752AE], 0, 0, 0, {"S60ProductID"}
+          [0x1028315F], 0, 0, 0, {"S60ProductID"}
+
+          "$(EPOCROOT)epoc32/release/$(PLATFORM)/$(TARGET)/zelda3.exe"-"!:\sys\bin\zelda3.exe"
+          "$(EPOCROOT)epoc32/data/z/resource/apps/zelda3.rsc"-"!:\resource\apps\zelda3.rsc"
+          "$(EPOCROOT)epoc32/data/z/private/10003a3f/import/apps/zelda3_reg.rsc"-"!:\private\10003a3f\import\apps\zelda3_reg.rsc"
+          "zelda3_assets.bps"-"E:\zelda3\zelda3_assets.bps"
+          "zelda3.ini"-"E:\zelda3\zelda3.ini"
+          Z3_EOF
+          mkdir -p s60v3/tools
+          cat > s60v3/tools/patch_s60v3.py <<'Z3_EOF'
+          #!/usr/bin/env python3
+          """Make the zelda3 sources safe for ARMv5 / GCCE 3.4.3 (run from the repo root).
+          GCC 3.4 cannot express unaligned access with aligned(1) typedefs, so packed structs are used."""
+          import glob, re
+
+          def rd(p): return open(p, encoding="latin-1").read()          # universal newlines
+          def wr(p, s): open(p, "w", encoding="latin-1", newline="\n").write(s)
+
+          def sub(path, old, new, count=1):
+              s = rd(path)
+              assert s.count(old) >= 1, "%s: not found: %r" % (path, old)
+              wr(path, s.replace(old, new) if count == 0 else s.replace(old, new, count))
+
+          def closing(s, i, a, b):
+              depth = 0
+              while True:
+                  if s[i] == a: depth += 1
+                  elif s[i] == b:
+                      depth -= 1
+                      if not depth: return i
+                  i += 1
+
+          # 1. unaligned-safe types and the WORD/DWORD macros
+          sub("src/types.h", "typedef unsigned int uint;\n",
+              "typedef unsigned int uint;\n" + "".join(
+                  "typedef struct { %s v; } __attribute__((packed, may_alias)) %su;\n" % (t, n)
+                  for n, t in (("u16", "uint16"), ("s16", "int16"), ("u32", "uint32"), ("s32", "int32"), ("u64", "uint64"))))
+          sub("src/types.h", "((*(uint32*)&(x))&0xffffff)", "((((u32u*)&(x))->v)&0xffffff)")
+          sub("src/types.h", "#define WORD(x) (*(uint16*)&(x))", "#define WORD(x) (((u16u*)&(x))->v)")
+          sub("src/types.h", "#define DWORD(x) (*(uint32*)&(x))", "#define DWORD(x) (((u32u*)&(x))->v)")
+
+          # 2. every scalar "*(uintNN*)expr" becomes a packed access
+          CAST = re.compile(r"\*\s*\(\s*(const\s+)?(u?)int(16|32|64)(?:_t)?\s*\*\s*\)\s*")
+          def fix_casts(s):
+              pos, n = 0, 0
+              while True:
+                  m = CAST.search(s, pos)
+                  if not m: return s, n
+                  i = m.end()
+                  # a multiplication by a cast would be preceded by an operand
+                  prev = s[:m.start()].rstrip()[-1:]
+                  if prev.isalnum() and not s[:m.start()].rstrip().endswith("return") or prev in ")]":
+                      line = s[s.rfind("\n", 0, m.start()) + 1:m.start()]
+                      if not re.search(r"\b(if|while|for)\s*\(.*\)\s*$", line):
+                          pos = i; continue
+                  if s[i] == "(":
+                      j = closing(s, i, "(", ")") + 1
+                  else:
+                      k = re.compile(r"&?\s*\w+").match(s, i)
+                      assert k, s[m.start():m.start() + 60]
+                      j = k.end()
+                      while True:
+                          if s[j] == "[": j = closing(s, j, "[", "]") + 1
+                          elif s[j] == ".": j = re.compile(r"\.\w+").match(s, j).end()
+                          elif s.startswith("->", j): j = re.compile(r"->\w+").match(s, j).end()
+                          else: break
+                  t = ("u" if m.group(2) else "s") + m.group(3) + "u"
+                  rep = "(((%s%s*)(%s))->v)" % (m.group(1) or "", t, s[i:j])
+                  s = s[:m.start()] + rep + s[j:]
+                  pos = m.start() + 4
+                  n += 1
+
+          # 3. uint16 arrays that live at odd g_ram addresses
+          ODD = ["tiledetect_which_y_pos", "swimcoll_var5", "swimcoll_var1", "agahnim_pal_setting",
+                 "deaths_per_palace", "selectfile_arr1", "bombos_y_coord", "bombos_x_coord"]
+          for name in ODD:
+              sub("src/variables.h", "#define %s ((uint16*)(" % name, "#define %s ((u16u*)(" % name)
+
+          files = [f.replace("\\", "/") for f in glob.glob("src/*.[ch]") + glob.glob("snes/*.[ch]")]
+          total = 0
+          for f in files:
+              if f in ("snes/ppu.c", "src/main.c", "src/opengl.c", "src/glsl_shader.c", "src/types.h"):
+                  continue                                              # ppu.c only touches aligned buffers (and is hot)
+              s = rd(f)
+              t = s
+              for name in ODD:
+                  for m in reversed(list(re.finditer(r"\b%s\[" % name, t))):
+                      j = closing(t, m.end() - 1, "[", "]") + 1
+                      t = t[:j] + ".v" + t[j:]
+              t, n = fix_casts(t)
+              total += n
+              if t != s: wr(f, t)
+          print("packed accesses: %d" % total)
+
+          # 4. places that keep an odd (or possibly odd) pointer around
+          def walk(path, start, ptr, decl_old, decl_new):
+              """Patch one function: retype a pointer and add .v to every ptr[...] in it."""
+              s = rd(path)
+              a = s.index(start)
+              b = s.index("\n}\n", a)
+              body = s[a:b]
+              assert decl_old in body, "%s: %r" % (path, decl_old)
+              body = body.replace(decl_old, decl_new)
+              for m in reversed(list(re.finditer(r"\b%s\[" % ptr, body))):
+                  j = closing(body, m.end() - 1, "[", "]") + 1
+                  body = body[:j] + ".v" + body[j:]
+              wr(path, s[:a] + body + s[b:])
+
+          walk("src/load_gfx.c", "void LoadDefaultGraphics()", "tmp",
+               "uint16 *tmp = (uint16 *)&g_ram[0xbf];", "u16u *tmp = (u16u *)&g_ram[0xbf];")
+          walk("src/load_gfx.c", "void Do3To4High(", "t",
+               "uint16 *t = (uint16 *)&dung_line_ptrs_row0;", "u16u *t = (u16u *)&dung_line_ptrs_row0;")
+          for h in files:
+              if h.endswith(".h") or h == "src/dungeon.c":
+                  s = rd(h)
+                  t = re.sub(r"const uint16 \*GetRoomDoorInfo\(", "const u16u *GetRoomDoorInfo(", s)
+                  if t != s: wr(h, t)
+          sub("src/dungeon.c", "return (uint16 *)(kDungeonRoom + kDungeonRoomDoorOffs[room]);",
+              "return (const u16u *)(kDungeonRoom + kDungeonRoomDoorOffs[room]);")
+          s = rd("src/dungeon.c")
+          assert len(re.findall(r"const uint16 \*dp = GetRoomDoorInfo", s)) == 2
+          s = s.replace("const uint16 *dp = GetRoomDoorInfo", "const u16u *dp = GetRoomDoorInfo")
+          s = re.sub(r"\bdp\[i\](?!\.v)", "dp[i].v", s)
+          wr("src/dungeon.c", s)
+
+          # 5. g_ram alignment, and integer resampling (ARM9 has no FPU)
+          sub("src/zelda_rtl.c", "uint8 g_ram[131072];", "uint8 g_ram[131072] __attribute__((aligned(8)));")
+          sub("snes/dsp.c", "float adder = 534.0f / samplesPerFrame;", "uint32_t adder = (534u << 16) / samplesPerFrame;")
+          sub("snes/dsp.c", "float location = 0.0f;", "uint32_t location = 0;")
+          sub("snes/dsp.c", "(int)location", "(location >> 16)", 0)
+
+          # 6. core .mmp: list every C source
+          import os
+          srcs = sorted(f.replace("\\", "/") for f in glob.glob("src/*.c") + glob.glob("snes/*.c"))
+          srcs = [f for f in srcs if f not in ("src/main.c", "src/opengl.c", "src/glsl_shader.c")]
+          names = [os.path.basename(f) for f in srcs] + ["z3_platform.c", "opus_stub.c"]
+          assert len(names) == len(set(names)), "duplicate object names"
+          lines = []
+          for d in ("src", "snes"):
+              lines.append("SOURCEPATH      ../../%s" % d)
+              lines += ["SOURCE          %s" % os.path.basename(f) for f in srcs if f.startswith(d + "/")]
+              lines.append("")
+          tmpl = open("s60v3/group/zelda3core.mmp.in").read()
+          open("s60v3/group/zelda3core.mmp", "w").write(tmpl.replace("@CORE_SOURCES@", "\n".join(lines)))
+          print("core mmp: %d C sources" % len(srcs))
+          Z3_EOF
+          python3 s60v3/tools/patch_s60v3.py
+          BPS=$(find . -name zelda3_assets.bps -not -path "./s60v3/*" | head -1)
+          test -n "$BPS" || { echo "::error::zelda3_assets.bps not found in the repo"; exit 1; }
+          cp "$BPS" s60v3/sis/zelda3_assets.bps
+          sed -e 's/^\(EnableAudio *= *\).*/\11/' -e 's/^\(Autosave *= *\).*/\10/' zelda3.ini > s60v3/sis/zelda3.ini
+      - uses: actions/upload-artifact@v4
+        with:
+          name: port-src
+          path: |
+            src
+            snes
+            third_party
+            s60v3
+
+  host-check:
+    name: Core build check (host)
+    needs: sources
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: port-src, path: . }
+      - name: Compile the patched core against the phone headers
+        run: |
+          for f in src/*.c snes/*.c s60v3/core/*.c; do
+            case $f in src/main.c|src/opengl.c|src/glsl_shader.c) continue;; esac
+            gcc -std=gnu99 -nostdinc -fno-builtin -DNDEBUG -DSYSTEM_VOLUME_MIXER_AVAILABLE=0 \
+                -Is60v3/compat -Is60v3/core -I. -w -Werror=implicit-function-declaration \
+                -Werror=incompatible-pointer-types -c $f -o /dev/null
+          done
+
+  build:
+    name: Compile with S60 3rd SDK (E65)
+    needs: [sources, host-check]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: port-src, path: . }
+      - name: Host packages
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y libc6:i386 unshield flex bison zlib1g-dev unzip curl build-essential
+      - name: Restore SDK cache
+        id: sdk
+        uses: actions/cache/restore@v4
+        with:
+          path: tc
+          key: s60-30-gcce343-v1
+      - name: Toolchain + SDK 3.0
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/RetroSym/symbian-s60v3-toolchain.git tc
+          WITH_FP1=0 sh tc/setup.sh
+          # S60 3rd Edition SDK (Symbian 9.1). The archive name differs between mirrors.
+          AO=https://archive.org/download/nokia_sdks_n_dev_tools
+          TOP=$PWD/tc
+          for f in S60-SDK-0616-3.0-mr.3.749.zip S60_3rd_SDK_v1.0.zip S60_3rd_SDK_v1_0.zip; do
+            rm -rf $TOP/s60_30
+            curl -fL --retry 3 -o sdk30.zip $AO/$f || continue
+            (cd $TOP/gnupoc/gnupoc-package-1.22/sdks && ./install_gnupoc_s60_30 $GITHUB_WORKSPACE/sdk30.zip $TOP/s60_30) || continue
+            test -f $TOP/s60_30/epoc32/include/e32base.h && { echo "SDK 3.0 from $f"; break; }
+          done
+          test -f $TOP/s60_30/epoc32/include/e32base.h || { echo "::error::no usable S60 3.0 SDK archive"; exit 1; }
+          find $TOP/s60_30/epoc32/tools -name '*.pm' -o -name '*.pl' | xargs perl -pi -e 's/\bdefined\s*\(\s*([%@])/(\1/g; s/\bdefined\s+([%@])/\1/g'
+      - name: Trim toolchain before caching
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          rm -rf tc/s60_32 sdk30.zip
+          find tc -type f \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.tar.bz2' \) -not -path 'tc/s60_30/*' -delete
+          du -sh tc
+      - name: Save SDK cache
+        if: steps.sdk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: tc
+          key: s60-30-gcce343-v1
+      - name: Compile
+        run: |
+          export EPOCROOT=$PWD/tc/s60_30/
+          export PATH=$PWD/tc/gnupoc-bin:$PWD/tc/csl-gcc/bin:$PATH
+          cd s60v3/group
+          bldmake bldfiles
+          abld build -keepgoing gcce urel 2>&1 | tee ../../build.log
+          R=${EPOCROOT}epoc32
+          test -f $R/release/gcce/urel/zelda3.exe || { echo "::error::zelda3.exe was not built"; grep -iE "error|undefined" ../../build.log | head -60; exit 1; }
+          S=$GITHUB_WORKSPACE/stage/epoc32
+          mkdir -p $S/release/armv5/urel $S/data/z/resource/apps $S/data/z/private/10003a3f/import/apps
+          cp $R/release/gcce/urel/zelda3.exe $S/release/armv5/urel/
+          cp $(find $R/data -iname zelda3.rsc | head -1) $S/data/z/resource/apps/zelda3.rsc
+          cp $(find $R/data -iname zelda3_reg.rsc | head -1) $S/data/z/private/10003a3f/import/apps/zelda3_reg.rsc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: build-log, path: build.log, if-no-files-found: ignore }
+      - name: Collect signing tools from SDK 3.0
+        run: |
+          mkdir -p stage/signtools
+          find tc/s60_30/epoc32/tools -maxdepth 1 -type f \( -iname 'makekeys.exe' -o -iname 'signsis.exe' -o -iname '*.dll' \) -exec cp {} stage/signtools/ \;
+          test -f stage/signtools/makekeys.exe && test -f stage/signtools/signsis.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: e65-stage, path: stage }
+
+  package:
+    name: Package and self-sign SIS
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: port-src, path: . }
+      - uses: actions/download-artifact@v4
+        with: { name: e65-stage, path: stage }
+      - name: makesis + signsis
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://nnp.nnchan.ru/dl/symbiansr1_gcce_workflow.zip -OutFile symbiansdk.zip
+          Expand-Archive symbiansdk.zip -DestinationPath .
+          $T = "$pwd/SDK/epoc32/tools"
+          $STAGE = "$pwd/stage/"
+          cd s60v3/sis
+          (Get-Content zelda3.pkg).Replace('$(EPOCROOT)', $STAGE).Replace('$(PLATFORM)', 'armv5').Replace('$(TARGET)', 'urel') | Set-Content zelda3.pkg
+          & "$T/makesis.exe" zelda3.pkg zelda3.sis
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & "$STAGE/signtools/makekeys.exe" -cert -password zelda3 -len 2048 -dname "CN=Zelda3 OR=Homebrew CO=UA" z3.key z3.cer
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & "$STAGE/signtools/signsis.exe" zelda3.sis zelda3_selfsigned.sis z3.cer z3.key zelda3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zelda3-e65
+          path: s60v3/sis/*.sis
+          if-no-files-found: error
