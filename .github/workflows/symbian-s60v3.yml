@@ -468,6 +468,23 @@ jobs:
               return Fs().Replace(a, b) == KErrNone ? 0 : -1;
               }
 
+          // Appends a line to E:\\zelda3\\log.txt, flushed at once so it survives a panic.
+          void z3_log(const char* aMsg)
+              {
+              TFileName full;
+              FullName(full, "log.txt");
+              RFile file;
+              TInt err = file.Open(Fs(), full, EFileWrite);
+              if (err == KErrNotFound) err = file.Create(Fs(), full, EFileWrite);
+              if (err != KErrNone) return;
+              TInt end = 0;
+              file.Seek(ESeekEnd, end);
+              file.Write(TPtrC8((const TUint8*)aMsg, strlen(aMsg)));
+              file.Write(_L8("\r\n"));
+              file.Flush();
+              file.Close();
+              }
+
           // ---- formatting: %d %i %u %x %X %s %c %%, with 0 flag, width and precision --
           int vsnprintf(char* out, zsize cap, const char* fmt, z3va va)
               {
@@ -2148,6 +2165,36 @@ jobs:
           sub("src/util.h", "typedef struct SDL_Window SDL_Window;\n", "")
           sub("src/variables.h", "typedef struct RoomBounds {", "struct RoomBounds {")
           sub("src/variables.h", "} RoomBounds;\n", "};\n")
+
+          # 8. name screen: the player name sits at odd SRAM offset 0x3d9, ARMv5 cannot use a plain uint16* there
+          SF = "src/select_file.c"
+          def odd_name(start, const=""):
+              walk(SF, start, "name", "%suint16 *name = (uint16 *)(" % const, "%su16u *name = (%su16u *)(" % (const, const))
+          s = rd(SF)
+          starts = []
+          for m in re.finditer(r"uint16 \*name = \(uint16 \*\)\(", s):
+              head = list(re.finditer(r"^\w[^\n]*\([^\n]*\{[^\n]*$", s[:m.start()], re.M))[-1].group(0)
+              const = "const " if s[:m.start()].endswith("const ") else ""
+              starts.append((head, const))
+          assert len(starts) == 4, starts
+          for head, const in starts:
+              odd_name(head, const)
+          sub(SF, "*name++", "(name++)->v", 0)
+
+          # 9. opposite directions at once read past the cursor tables
+          sub(SF, "if (joypad1H_last & 3) {", "if ((joypad1H_last & 3) == 1 || (joypad1H_last & 3) == 2) {")
+          sub(SF, "  if (a) {\n    if ((a * 2", "  if (a == 4 || a == 8) {\n    if ((a * 2")
+
+          # 10. name screen log -> E:\zelda3\log.txt
+          sub(SF, "void Module04_NameFile() {", """#ifdef __SYMBIAN32__
+          void z3_log(const char *msg);
+          #else
+          #define z3_log(msg) ((void)0)
+          #endif
+
+          void Module04_NameFile() {""")
+          sub(SF, "  case 0: NameFile_EraseSave(); break;", "  case 0: z3_log(\"name: erase save\"); NameFile_EraseSave(); z3_log(\"name: erase done\"); break;")
+          sub(SF, "  ZeldaWriteSram();\n  ReturnToFileSelect();", "  z3_log(\"name: writing sram\");\n  ZeldaWriteSram();\n  z3_log(\"name: sram written\");\n  ReturnToFileSelect();\n  z3_log(\"name: back to file select\");")
 
           # 7. core .mmp: list every C source
           import os
